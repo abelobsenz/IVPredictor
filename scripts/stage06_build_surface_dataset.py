@@ -21,10 +21,15 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
+from pipeline_paths import (
+    DAILY_SURFACE_INPUT_DEFAULT,
+    SUPERVISED_L5_PREFIX_CANONICAL,
+    SURFACE_GRID_INPUT_DEFAULT,
+)
 
-SURFACE_DEFAULT = "daily_surface_grid_noarb.csv"
-GRID_DEFAULT = "surface_grid.json"
-OUT_PREFIX_DEFAULT = "supervised_L5"
+SURFACE_DEFAULT = DAILY_SURFACE_INPUT_DEFAULT
+GRID_DEFAULT = SURFACE_GRID_INPUT_DEFAULT
+OUT_PREFIX_DEFAULT = SUPERVISED_L5_PREFIX_CANONICAL
 
 
 def parse_args() -> argparse.Namespace:

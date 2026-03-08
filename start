@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CMD="${1:-}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  start ui [streamlit options...]
+
+Examples:
+  ./start ui
+  ./start ui --server.port 8502
+EOF
+}
+
+if [[ -z "$CMD" ]]; then
+  usage
+  exit 1
+fi
+
+case "$CMD" in
+  ui)
+    shift || true
+    echo "[start ui] Launching Streamlit (latest saved run stats only)..."
+    exec python3 -m streamlit run "$ROOT/scripts/stage13_launch_dashboard.py" "$@" -- --artifacts-dir "$ROOT/artifacts/models"
+    ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac

@@ -17,11 +17,18 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from pipeline_paths import (
+    JOINED_OPTIONS_CANONICAL,
+    RAW_FORWARDS_INPUT_DEFAULT,
+    RAW_OPTIONS_INPUT_DEFAULT,
+    RAW_UNDERLYING_INPUT_DEFAULT,
+    TICKER_ALIAS_MAP_DEFAULT,
+)
 
-OPTION_DEFAULT = "Options_chain.csv"
-FORWARD_DEFAULT = "Foward_prices.csv"
-UNDERLYING_DEFAULT = "Underlying.csv"
-OUTPUT_DEFAULT = "joined_options_underlying.csv"
+OPTION_DEFAULT = RAW_OPTIONS_INPUT_DEFAULT
+FORWARD_DEFAULT = RAW_FORWARDS_INPUT_DEFAULT
+UNDERLYING_DEFAULT = RAW_UNDERLYING_INPUT_DEFAULT
+OUTPUT_DEFAULT = JOINED_OPTIONS_CANONICAL
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,7 +50,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--ticker-alias-map",
-        default=None,
+        default=TICKER_ALIAS_MAP_DEFAULT,
         help="Optional JSON mapping canonical tickers to historical aliases; aliases are normalized before underlying join",
     )
     parser.add_argument(

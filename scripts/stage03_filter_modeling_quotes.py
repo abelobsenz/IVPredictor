@@ -10,12 +10,19 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from pipeline_paths import (
+    CORE_FIELDS_CANONICAL,
+    MODELING_COVERAGE_CANONICAL,
+    MODELING_FIELDS_CANONICAL,
+    MODELING_REPORT_CANONICAL,
+    MODELING_SUMMARY_CANONICAL,
+)
 
-INPUT_DEFAULT = "model_core_fields_full_1996_2024.csv"
-OUTPUT_DEFAULT = "model_core_fields_full_1996_2024_modeling.csv"
-REPORT_DEFAULT = "model_core_fields_full_1996_2024_modeling_report.json"
-COVERAGE_DEFAULT = "model_core_fields_full_1996_2024_modeling_coverage.csv"
-SUMMARY_DEFAULT = "model_core_fields_full_1996_2024_modeling_coverage_summary.json"
+INPUT_DEFAULT = CORE_FIELDS_CANONICAL
+OUTPUT_DEFAULT = MODELING_FIELDS_CANONICAL
+REPORT_DEFAULT = MODELING_REPORT_CANONICAL
+COVERAGE_DEFAULT = MODELING_COVERAGE_CANONICAL
+SUMMARY_DEFAULT = MODELING_SUMMARY_CANONICAL
 
 
 def parse_args() -> argparse.Namespace:

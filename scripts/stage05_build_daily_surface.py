@@ -26,11 +26,17 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
+from pipeline_paths import (
+    CORE_FIELDS_INPUT_DEFAULT,
+    DAILY_SURFACE_CANONICAL,
+    DAILY_SURFACE_META_CANONICAL,
+    SURFACE_GRID_INPUT_DEFAULT,
+)
 
-INPUT_DEFAULT = "model_core_fields_iv_recomputed.csv"
-GRID_DEFAULT = "surface_grid.json"
-OUT_SURFACE_DEFAULT = "daily_surface_grid.csv"
-OUT_META_DEFAULT = "daily_surface_meta.csv"
+INPUT_DEFAULT = CORE_FIELDS_INPUT_DEFAULT
+GRID_DEFAULT = SURFACE_GRID_INPUT_DEFAULT
+OUT_SURFACE_DEFAULT = DAILY_SURFACE_CANONICAL
+OUT_META_DEFAULT = DAILY_SURFACE_META_CANONICAL
 
 
 def parse_args() -> argparse.Namespace:

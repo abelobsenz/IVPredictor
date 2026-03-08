@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate single checkpoint RMSE by moneyness/tenor bins vs persistence."""
+"""Evaluate quote RMSE by moneyness/tenor bins for model and quote-space baselines."""
 
 from __future__ import annotations
 
@@ -9,12 +9,25 @@ from pathlib import Path
 
 import numpy as np
 
-from model_grid2grid import GridDeltaConvNet
-from train_quote_space_only_v2 import (
+from surface_model import GridDeltaConvNet
+from pipeline_paths import (
+    CONTEXT_L5_TEST_INPUT_DEFAULT,
+    CONTEXT_L5_TRAIN_INPUT_DEFAULT,
+    CONTEXT_L5_VAL_INPUT_DEFAULT,
+    CONTEXT_L5_VAL_OPTIONAL_DEFAULT,
+    QUOTE_TRAINING_INPUT_DEFAULT,
+    SUPERVISED_L5_SCALERS_INPUT_DEFAULT,
+    SUPERVISED_L5_TEST_INPUT_DEFAULT,
+    SUPERVISED_L5_TRAIN_INPUT_DEFAULT,
+    SUPERVISED_L5_VAL_OPTIONAL_DEFAULT,
+)
+from baseline_quote_ridge import fit_quote_ridge_baseline, predict_quote_ridge_baseline
+from stage08_train_surface_model import (
     build_scaler_tensors,
     choose_device,
     decode_surface_from_scaled,
     interpolate_grid_to_quotes_torch,
+    interpolate_prev_quotes_to_targets_torch,
     load_and_validate,
     prepare_quote_aligned_splits,
     set_seed,
@@ -24,21 +37,27 @@ from train_quote_space_only_v2 import (
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Single-model quote-space error bins.")
     p.add_argument("--checkpoint", required=True)
-    p.add_argument("--surface-train", default="supervised_L5_train.npz")
-    p.add_argument("--surface-test", default="supervised_L5_test.npz")
-    p.add_argument("--context-train", default="supervised_L5_context_train.npz")
-    p.add_argument("--context-test", default="supervised_L5_context_test.npz")
-    p.add_argument("--surface-scalers", default="supervised_L5_scalers.json")
-    p.add_argument("--quotes-csv", default="model_core_fields_iv_recomputed.csv")
+    p.add_argument("--surface-train", default=SUPERVISED_L5_TRAIN_INPUT_DEFAULT)
+    p.add_argument("--surface-val", default=SUPERVISED_L5_VAL_OPTIONAL_DEFAULT)
+    p.add_argument("--surface-test", default=SUPERVISED_L5_TEST_INPUT_DEFAULT)
+    p.add_argument("--context-train", default=CONTEXT_L5_TRAIN_INPUT_DEFAULT)
+    p.add_argument("--context-val", default=CONTEXT_L5_VAL_OPTIONAL_DEFAULT)
+    p.add_argument("--context-test", default=CONTEXT_L5_TEST_INPUT_DEFAULT)
+    p.add_argument("--surface-scalers", default=SUPERVISED_L5_SCALERS_INPUT_DEFAULT)
+    p.add_argument("--quotes-csv", default=QUOTE_TRAINING_INPUT_DEFAULT)
     p.add_argument("--out-json", required=True)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--max-quotes-per-sample", type=int, default=96)
     p.add_argument("--min-quotes-per-sample", type=int, default=8)
     p.add_argument("--quote-chunksize", type=int, default=700_000)
+    p.add_argument("--quote-cache-path", default="")
+    p.add_argument("--quote-moneyness-min", type=float, default=0.0)
+    p.add_argument("--quote-moneyness-max", type=float, default=0.0)
     p.add_argument("--val-frac", type=float, default=0.15)
     p.add_argument("--k-bins", type=int, default=21)
     p.add_argument("--tau-rel-tol", type=float, default=0.30)
     p.add_argument("--min-count-per-cell", type=int, default=15)
+    p.add_argument("--ridge-lambda-grid", nargs="+", type=float, default=[1e-6, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0])
     p.add_argument("--epsilon", type=float, default=1e-8)
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     return p.parse_args()
@@ -52,15 +71,11 @@ def _rmse_from_sums(sum_sq: np.ndarray, count: np.ndarray, min_count: int) -> np
 
 
 def _weighted_axis_mean(mat: np.ndarray, count: np.ndarray, axis: int, min_count: int = 1) -> list[float | None]:
-    # axis=0 => collapse k, keep tenor; axis=1 => collapse tenor, keep k
     num = np.nansum(mat * count, axis=axis)
     den = np.sum(count, axis=axis)
     out: list[float | None] = []
     for n, d in zip(num, den):
-        if d < min_count:
-            out.append(None)
-        else:
-            out.append(float(n / d))
+        out.append(None if d < min_count else float(n / d))
     return out
 
 
@@ -78,7 +93,13 @@ def main() -> None:
     device = choose_device(torch, args.device)
 
     train_all = load_and_validate(args.surface_train, args.context_train, "train")
+    if bool(args.surface_val) != bool(args.context_val):
+        raise ValueError("Provide both --surface-val and --context-val, or neither.")
+    val_all = None
+    if args.surface_val and args.context_val:
+        val_all = load_and_validate(args.surface_val, args.context_val, "val")
     test_all = load_and_validate(args.surface_test, args.context_test, "test")
+
     scaler_payload = json.load(open(args.surface_scalers, "r", encoding="utf-8"))
     n_tickers = int(max(train_all["ticker_id"].max(), test_all["ticker_id"].max()) + 1)
     mean_np, std_np, id_to_ticker = build_scaler_tensors(scaler_payload, n_tickers=n_tickers)
@@ -89,18 +110,41 @@ def main() -> None:
         max_quotes_per_sample=int(cfg.get("max_quotes_per_sample", args.max_quotes_per_sample)),
         min_quotes_per_sample=int(cfg.get("min_quotes_per_sample", args.min_quotes_per_sample)),
         quote_chunksize=int(cfg.get("quote_chunksize", args.quote_chunksize)),
+        quote_cache_path=str(cfg.get("quote_cache_path", args.quote_cache_path)),
         quotes_csv=args.quotes_csv,
         quote_vega_power=float(cfg.get("quote_vega_power", 1.0)),
+        quote_moneyness_min=float(cfg.get("quote_moneyness_min", args.quote_moneyness_min)),
+        quote_moneyness_max=float(cfg.get("quote_moneyness_max", args.quote_moneyness_max)),
     )
     k_grid_np = np.asarray(scaler_payload["k_grid"], dtype=np.float32)
     tau_grid_np = np.asarray([d / 365.0 for d in scaler_payload["tau_days"]], dtype=np.float32)
-    _, _, test_ds, _, _ = prepare_quote_aligned_splits(
+    train_ds, val_ds, test_ds, _, _ = prepare_quote_aligned_splits(
         train_all,
         test_all,
         id_to_ticker,
         split_ns,
+        val_all=val_all,
         k_grid=k_grid_np,
         tau_grid=tau_grid_np,
+    )
+    quote_ridge_model = fit_quote_ridge_baseline(
+        torch,
+        train_ds=train_ds,
+        val_ds=val_ds if len(val_ds["X"]) else None,
+        mean_np=mean_np,
+        std_np=std_np,
+        scaler_payload=scaler_payload,
+        eps=args.epsilon,
+        lambda_grid=tuple(float(x) for x in args.ridge_lambda_grid),
+    )
+    quote_ridge_pred = predict_quote_ridge_baseline(
+        torch,
+        model=quote_ridge_model,
+        ds=test_ds,
+        mean_np=mean_np,
+        std_np=std_np,
+        scaler_payload=scaler_payload,
+        eps=args.epsilon,
     )
 
     te_dl = DataLoader(
@@ -113,21 +157,26 @@ def main() -> None:
             torch.from_numpy(test_ds["q_tau"]),
             torch.from_numpy(test_ds["q_sigma"]),
             torch.from_numpy(test_ds["q_mask"]),
+            torch.from_numpy(test_ds["prev_q_k"]),
+            torch.from_numpy(test_ds["prev_q_tau"]),
+            torch.from_numpy(test_ds["prev_q_sigma"]),
+            torch.from_numpy(test_ds["prev_q_mask"]),
+            torch.from_numpy(quote_ridge_pred.astype(np.float32)),
         ),
         batch_size=args.batch_size,
         shuffle=False,
         drop_last=False,
     )
 
-    L, K, M = train_all["X"].shape[1:]
+    lookback, k_size, m_size = train_all["X"].shape[1:]
     context_dim = train_all["context"].shape[1]
     aux_channels = test_ds["aux_maps"].shape[1]
     model = GridDeltaConvNet(
-        lookback=L,
+        lookback=lookback,
         context_dim=context_dim,
         n_tickers=n_tickers,
-        k_size=K,
-        m_size=M,
+        k_size=k_size,
+        m_size=m_size,
         k_coords=scaler_payload["k_grid"],
         tau_coords=[d / 365.0 for d in scaler_payload["tau_days"]],
         aux_channels=aux_channels,
@@ -146,22 +195,22 @@ def main() -> None:
     std_t = torch.tensor(std_np, device=device)
     k_grid = torch.tensor(k_grid_np, dtype=torch.float32, device=device)
     tau_days = np.asarray(scaler_payload["tau_days"], dtype=np.int32)
-    tau_years = tau_grid_np
-    tau_grid = torch.tensor(tau_years, dtype=torch.float32, device=device)
+    tau_grid = torch.tensor(tau_grid_np, dtype=torch.float32, device=device)
 
     k_min = float(k_grid.min().item())
     k_max = float(k_grid.max().item())
     k_edges = np.linspace(k_min, k_max, args.k_bins + 1, dtype=np.float64)
-    k_centers = 0.5 * (k_edges[:-1] + k_edges[1:])
     Kb = args.k_bins
     Mb = len(tau_days)
 
-    sum_sq_model = {tk: np.zeros((Kb, Mb), dtype=np.float64) for tk in tickers}
-    sum_sq_pers = {tk: np.zeros((Kb, Mb), dtype=np.float64) for tk in tickers}
+    metric_names = ["model", "quote_ridge", "persistence"]
+    sum_sq = {name: {tk: np.zeros((Kb, Mb), dtype=np.float64) for tk in tickers} for name in metric_names}
     count = {tk: np.zeros((Kb, Mb), dtype=np.int64) for tk in tickers}
 
     with torch.no_grad():
-        for xb, ab, cb, tb, kq, tq, sq, mq in te_dl:
+        k_span = float(np.max(k_grid_np) - np.min(k_grid_np))
+        tau_span = float(np.max(tau_grid_np) - np.min(tau_grid_np))
+        for xb, ab, cb, tb, kq, tq, sq, mq, pk, pt, ps, pm, rq in te_dl:
             xb = xb.to(device)
             ab = ab.to(device)
             cb = cb.to(device)
@@ -170,14 +219,22 @@ def main() -> None:
             tq = tq.to(device)
             sq = sq.to(device)
             mq = mq.to(device)
+            pk = pk.to(device)
+            pt = pt.to(device)
+            ps = ps.to(device)
+            pm = pm.to(device)
+            rq = rq.to(device)
 
             _, y_scaled = model(xb, cb, tb, aux_maps=ab)
-            y_last = xb[:, -1, :, :]
-            y_w = decode_surface_from_scaled(torch, y_scaled, tb, mean_t, std_t, scaler_payload, eps=args.epsilon)
-            y_last_w = decode_surface_from_scaled(torch, y_last, tb, mean_t, std_t, scaler_payload, eps=args.epsilon)
+            mw = decode_surface_from_scaled(torch, y_scaled, tb, mean_t, std_t, scaler_payload, eps=args.epsilon)
 
-            sig_m = interpolate_grid_to_quotes_torch(torch, y_w, kq, tq, k_grid, tau_grid, eps=args.epsilon)
-            sig_p = interpolate_grid_to_quotes_torch(torch, y_last_w, kq, tq, k_grid, tau_grid, eps=args.epsilon)
+            preds = {
+                "model": interpolate_grid_to_quotes_torch(torch, mw, kq, tq, k_grid, tau_grid, eps=args.epsilon),
+                "quote_ridge": rq,
+                "persistence": interpolate_prev_quotes_to_targets_torch(
+                    torch, pk, pt, ps, pm, kq, tq, k_span, tau_span, eps=args.epsilon
+                ),
+            }
 
             for i in range(tb.size(0)):
                 tk = id_to_ticker[int(tb[i].item())]
@@ -188,12 +245,10 @@ def main() -> None:
                 k_i = kq[i].cpu().numpy()[mask_i]
                 tau_i = tq[i].cpu().numpy()[mask_i]
                 y_i = sq[i].cpu().numpy()[mask_i]
-                pred_m = sig_m[i].cpu().numpy()[mask_i]
-                pred_p = sig_p[i].cpu().numpy()[mask_i]
+                pred_np = {name: tensor[i].cpu().numpy()[mask_i] for name, tensor in preds.items()}
 
                 k_bin = np.searchsorted(k_edges, k_i, side="right") - 1
                 k_bin = np.clip(k_bin, 0, Kb - 1)
-
                 tau_days_i = tau_i * 365.0
                 rel = np.abs((tau_days_i[:, None] - tau_days[None, :]) / np.maximum(tau_days[None, :], 1e-9))
                 tau_bin = np.argmin(rel, axis=1)
@@ -204,50 +259,43 @@ def main() -> None:
 
                 k_bin = k_bin[keep_tau]
                 tau_bin = tau_bin[keep_tau]
-                err_m = pred_m[keep_tau] - y_i[keep_tau]
-                err_p = pred_p[keep_tau] - y_i[keep_tau]
+                err_np = {name: pred_np[name][keep_tau] - y_i[keep_tau] for name in metric_names}
 
-                for b_k, b_t, e_m, e_p in zip(k_bin, tau_bin, err_m, err_p):
-                    sum_sq_model[tk][b_k, b_t] += float(e_m * e_m)
-                    sum_sq_pers[tk][b_k, b_t] += float(e_p * e_p)
-                    count[tk][b_k, b_t] += 1
+                for idx_k, idx_t, pos in zip(k_bin, tau_bin, range(len(k_bin))):
+                    for name in metric_names:
+                        e = float(err_np[name][pos])
+                        sum_sq[name][tk][idx_k, idx_t] += e * e
+                    count[tk][idx_k, idx_t] += 1
 
     by_ticker = {}
     for tk in tickers:
-        rm_m = _rmse_from_sums(sum_sq_model[tk], count[tk], args.min_count_per_cell)
-        rm_p = _rmse_from_sums(sum_sq_pers[tk], count[tk], args.min_count_per_cell)
-        imp = rm_p - rm_m
-
-        total_n = int(count[tk].sum())
-        overall_m = float(np.sqrt(sum_sq_model[tk].sum() / max(total_n, 1)))
-        overall_p = float(np.sqrt(sum_sq_pers[tk].sum() / max(total_n, 1)))
-        overall_imp = float((overall_p - overall_m) / max(overall_p, 1e-12) * 100.0)
-
+        method_rm = {
+            name: _rmse_from_sums(sum_sq[name][tk], count[tk], args.min_count_per_cell) for name in metric_names
+        }
         by_ticker[tk] = {
-            "overall": {
-                "n_quotes_included": total_n,
-                "model_rmse": overall_m,
-                "persistence_rmse": overall_p,
-                "improvement_pct": overall_imp,
-            },
-            "model_rmse": np.where(np.isnan(rm_m), None, rm_m).tolist(),
-            "persistence_rmse": np.where(np.isnan(rm_p), None, rm_p).tolist(),
-            "improvement": np.where(np.isnan(imp), None, imp).tolist(),
             "count": count[tk].astype(int).tolist(),
-            "by_tenor_model_rmse": _weighted_axis_mean(rm_m, count[tk], axis=0),
-            "by_tenor_persistence_rmse": _weighted_axis_mean(rm_p, count[tk], axis=0),
-            "by_moneyness_model_rmse": _weighted_axis_mean(rm_m, count[tk], axis=1),
-            "by_moneyness_persistence_rmse": _weighted_axis_mean(rm_p, count[tk], axis=1),
+            "model_rmse": np.where(np.isnan(method_rm["model"]), None, method_rm["model"]).tolist(),
+            "quote_ridge_rmse": np.where(np.isnan(method_rm["quote_ridge"]), None, method_rm["quote_ridge"]).tolist(),
+            "persistence_rmse": np.where(np.isnan(method_rm["persistence"]), None, method_rm["persistence"]).tolist(),
+            "by_tenor_model_rmse": _weighted_axis_mean(method_rm["model"], count[tk], axis=0),
+            "by_tenor_quote_ridge_rmse": _weighted_axis_mean(method_rm["quote_ridge"], count[tk], axis=0),
+            "by_tenor_persistence_rmse": _weighted_axis_mean(method_rm["persistence"], count[tk], axis=0),
+            "by_moneyness_model_rmse": _weighted_axis_mean(method_rm["model"], count[tk], axis=1),
+            "by_moneyness_quote_ridge_rmse": _weighted_axis_mean(method_rm["quote_ridge"], count[tk], axis=1),
+            "by_moneyness_persistence_rmse": _weighted_axis_mean(method_rm["persistence"], count[tk], axis=1),
         }
 
     out = {
-        "checkpoint": args.checkpoint,
+        "checkpoint": str(args.checkpoint),
         "k_bin_edges": k_edges.tolist(),
-        "k_bin_labels": [f"{x:.2f}" for x in k_centers],
-        "tau_days": tau_days.tolist(),
-        "tau_days_labels": [str(int(x)) for x in tau_days.tolist()],
-        "tau_rel_tolerance": args.tau_rel_tol,
-        "min_count_per_cell": args.min_count_per_cell,
+        "tau_days": tau_days.astype(int).tolist(),
+        "min_count_per_cell": int(args.min_count_per_cell),
+        "tau_relative_tolerance": float(args.tau_rel_tol),
+        "metric_notes": {
+            "model": "ConvNet surface forecast interpolated to quotes.",
+            "quote_ridge": "Per-ticker ridge autoregression fit directly in quote space.",
+            "persistence": "Carry-forward of previous-day observed quotes.",
+        },
         "by_ticker": by_ticker,
     }
 

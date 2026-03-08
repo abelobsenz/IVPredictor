@@ -9,25 +9,36 @@ from pathlib import Path
 
 import numpy as np
 
-from model_grid2grid import GridDeltaConvNet
-from train_quote_space_only_v2 import choose_device, decode_surface_from_scaled, set_seed
+from surface_model import GridDeltaConvNet
+from pipeline_paths import (
+    CONTEXT_L5_TEST_INPUT_DEFAULT,
+    SUPERVISED_L5_SCALERS_INPUT_DEFAULT,
+    SUPERVISED_L5_TEST_INPUT_DEFAULT,
+    SUPERVISED_L5_TRAIN_INPUT_DEFAULT,
+)
+from stage08_train_surface_model import build_scaler_tensors, choose_device, decode_surface_from_scaled, set_seed
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Export 3D IV surface snapshots for a single checkpoint.")
     p.add_argument("--checkpoint", required=True)
-    p.add_argument("--surface-test", default="supervised_L5_test.npz")
-    p.add_argument("--context-test", default="supervised_L5_context_test.npz")
-    p.add_argument("--surface-scalers", default="supervised_L5_scalers.json")
+    p.add_argument("--surface-train", default=SUPERVISED_L5_TRAIN_INPUT_DEFAULT)
+    p.add_argument("--surface-test", default=SUPERVISED_L5_TEST_INPUT_DEFAULT)
+    p.add_argument("--context-test", default=CONTEXT_L5_TEST_INPUT_DEFAULT)
+    p.add_argument("--surface-scalers", default=SUPERVISED_L5_SCALERS_INPUT_DEFAULT)
     p.add_argument("--out-json", required=True)
-    p.add_argument(
-        "--all-dates",
-        action="store_true",
-        help="Export all test dates per ticker (default: latest date only).",
-    )
+    p.add_argument("--all-dates", action="store_true", help="Export all test dates per ticker.")
     p.add_argument("--epsilon", type=float, default=1e-8)
+    p.add_argument(
+        "--support-threshold",
+        type=float,
+        default=0.05,
+        help="Hide grid cells with input-day support_score below this threshold in downstream UI plots.",
+    )
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     return p.parse_args()
+
+
 def main() -> None:
     args = parse_args()
     try:
@@ -43,8 +54,12 @@ def main() -> None:
     te = np.load(args.surface_test, allow_pickle=True)
     ce = np.load(args.context_test, allow_pickle=True)
     X = te["X"].astype(np.float32)
-    X_aux = te["X_aux"].astype(np.float32) if "X_aux" in te.files else np.zeros((len(X), 0, X.shape[2], X.shape[3]), dtype=np.float32)
     Y = te["y"].astype(np.float32)
+    X_aux = (
+        te["X_aux"].astype(np.float32)
+        if "X_aux" in te.files
+        else np.zeros((len(X), 0, X.shape[2], X.shape[3]), dtype=np.float32)
+    )
     tid = te["ticker_id"].astype(np.int64)
     target_date = te["target_date"].astype("U10")
     input_end_date = te["input_end_date"].astype("U10")
@@ -60,16 +75,13 @@ def main() -> None:
     tau_days = np.asarray(scal["tau_days"], dtype=np.float64)
     tau_years = tau_days / 365.0
     k_grid = np.asarray(scal["k_grid"], dtype=np.float64)
-    m_grid = np.exp(k_grid)  # actual moneyness K/F
+    m_grid = np.exp(k_grid)
 
-    n_ticker = int(tid.max() + 1)
-    M = len(tau_days)
-    mean = np.zeros((n_ticker, M), dtype=np.float32)
-    std = np.ones((n_ticker, M), dtype=np.float32)
-    for i in range(n_ticker):
-        tk = id_to_ticker[i]
-        mean[i] = np.asarray(scal["scalers"][tk]["mean"], dtype=np.float32)
-        std[i] = np.asarray(scal["scalers"][tk]["std"], dtype=np.float32)
+    n_ticker = int(max(tid.max(), max(id_to_ticker.keys())) + 1)
+    mean_np, std_np, _ = build_scaler_tensors(scal, n_tickers=n_ticker)
+    mean_t = torch.from_numpy(mean_np).to(device)
+    std_t = torch.from_numpy(std_np).to(device)
+    tid_t = torch.from_numpy(tid).to(device)
 
     model = GridDeltaConvNet(
         lookback=X.shape[1],
@@ -98,19 +110,15 @@ def main() -> None:
             torch.from_numpy(tid).to(device),
             aux_maps=torch.from_numpy(X_aux).to(device),
         )
-    mean_t = torch.from_numpy(mean).to(device)
-    std_t = torch.from_numpy(std).to(device)
-    tid_t = torch.from_numpy(tid).to(device)
+
     y_pred_w = decode_surface_from_scaled(torch, y_pred_scaled, tid_t, mean_t, std_t, scal, eps=args.epsilon).cpu().numpy()
     y_true_w = decode_surface_from_scaled(torch, torch.from_numpy(Y).to(device), tid_t, mean_t, std_t, scal, eps=args.epsilon).cpu().numpy()
-    y_pers_w = decode_surface_from_scaled(torch, torch.from_numpy(X[:, -1, :, :]).to(device), tid_t, mean_t, std_t, scal, eps=args.epsilon).cpu().numpy()
 
     def w_to_iv(w: np.ndarray) -> np.ndarray:
         return np.sqrt(np.maximum(w, args.epsilon) / np.maximum(tau_years[None, None, :], args.epsilon))
 
     y_pred_iv = w_to_iv(y_pred_w)
     y_true_iv = w_to_iv(y_true_w)
-    y_pers_iv = w_to_iv(y_pers_w)
 
     out = {
         "checkpoint": args.checkpoint,
@@ -118,12 +126,15 @@ def main() -> None:
         "moneyness_grid_k_over_f": m_grid.tolist(),
         "tau_days": tau_days.astype(int).tolist(),
         "tau_years": tau_years.tolist(),
+        "support_threshold": float(args.support_threshold),
         "all_dates": bool(args.all_dates),
         "snapshots": {},
     }
 
     for i in range(n_ticker):
-        tk = id_to_ticker[i]
+        tk = id_to_ticker.get(i)
+        if tk is None:
+            continue
         idx = np.where(tid == i)[0]
         if len(idx) == 0:
             continue
@@ -135,21 +146,20 @@ def main() -> None:
                     {
                         "input_end_date": str(input_end_date[pos]),
                         "target_date": str(target_date[pos]),
+                        "support_score_surface": X_aux[pos, 0].astype(float).tolist() if X_aux.shape[1] else [],
                         "pred_iv_surface": y_pred_iv[pos].astype(float).tolist(),
                         "actual_iv_surface": y_true_iv[pos].astype(float).tolist(),
-                        "persistence_iv_surface": y_pers_iv[pos].astype(float).tolist(),
                     }
                 )
             out["snapshots"][tk] = rows
         else:
-            # Use latest target date for this ticker in test.
             latest_pos = idx[np.argmax(target_date[idx])]
             out["snapshots"][tk] = {
                 "input_end_date": str(input_end_date[latest_pos]),
                 "target_date": str(target_date[latest_pos]),
+                "support_score_surface": X_aux[latest_pos, 0].astype(float).tolist() if X_aux.shape[1] else [],
                 "pred_iv_surface": y_pred_iv[latest_pos].astype(float).tolist(),
                 "actual_iv_surface": y_true_iv[latest_pos].astype(float).tolist(),
-                "persistence_iv_surface": y_pers_iv[latest_pos].astype(float).tolist(),
             }
 
     out_path = Path(args.out_json)

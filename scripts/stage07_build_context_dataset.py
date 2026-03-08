@@ -11,21 +11,31 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
+from pipeline_paths import (
+    CONTEXT_L5_PREFIX_CANONICAL,
+    DAILY_SURFACE_INPUT_DEFAULT,
+    RAW_UNDERLYING_INPUT_DEFAULT,
+    SUPERVISED_L5_SCALERS_INPUT_DEFAULT,
+    SUPERVISED_L5_TEST_INPUT_DEFAULT,
+    SUPERVISED_L5_TRAIN_INPUT_DEFAULT,
+    VIX_INPUT_DEFAULT,
+    ZERO_COUPON_INPUT_DEFAULT,
+)
 
-SURFACE_DEFAULT = "daily_surface_grid_noarb.csv"
-UNDERLYING_DEFAULT = "Underlying.csv"
-SCALERS_DEFAULT = "supervised_L5_scalers.json"
-TRAIN_SAMPLES_DEFAULT = "supervised_L5_train.npz"
-TEST_SAMPLES_DEFAULT = "supervised_L5_test.npz"
-OUT_PREFIX_DEFAULT = "supervised_L5_context"
+SURFACE_DEFAULT = DAILY_SURFACE_INPUT_DEFAULT
+UNDERLYING_DEFAULT = RAW_UNDERLYING_INPUT_DEFAULT
+SCALERS_DEFAULT = SUPERVISED_L5_SCALERS_INPUT_DEFAULT
+TRAIN_SAMPLES_DEFAULT = SUPERVISED_L5_TRAIN_INPUT_DEFAULT
+TEST_SAMPLES_DEFAULT = SUPERVISED_L5_TEST_INPUT_DEFAULT
+OUT_PREFIX_DEFAULT = CONTEXT_L5_PREFIX_CANONICAL
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build context features aligned to supervised samples.")
     p.add_argument("--surface", default=SURFACE_DEFAULT, help="No-arb dense surface CSV")
     p.add_argument("--underlying", default=UNDERLYING_DEFAULT, help="Underlying daily CSV")
-    p.add_argument("--vix-csv", default="FULL_VIX.csv", help="Optional daily VIX CSV")
-    p.add_argument("--zero-coupon-csv", default="FULL_zero_coupon_rate.csv", help="Optional zero curve CSV")
+    p.add_argument("--vix-csv", default=VIX_INPUT_DEFAULT, help="Optional daily VIX CSV")
+    p.add_argument("--zero-coupon-csv", default=ZERO_COUPON_INPUT_DEFAULT, help="Optional zero curve CSV")
     p.add_argument("--scalers-json", default=SCALERS_DEFAULT, help="Scaler JSON from supervised dataset build")
     p.add_argument("--samples-train", default=TRAIN_SAMPLES_DEFAULT, help="Train NPZ from supervised dataset")
     p.add_argument("--samples-val", default="", help="Optional validation NPZ from supervised dataset")

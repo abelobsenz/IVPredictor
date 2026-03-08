@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -14,22 +15,45 @@ from typing import Dict
 import numpy as np
 import pandas as pd
 
+from pipeline_paths import (
+    CONTEXT_L5_TEST_INPUT_DEFAULT,
+    CONTEXT_L5_TRAIN_INPUT_DEFAULT,
+    MODEL_RUN_DIR_CANONICAL,
+    QUOTE_TRAINING_INPUT_DEFAULT,
+    SUPERVISED_L5_SCALERS_INPUT_DEFAULT,
+    SUPERVISED_L5_TEST_INPUT_DEFAULT,
+    SUPERVISED_L5_TRAIN_INPUT_DEFAULT,
+)
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Quote-space-only training with persistence comparison.")
-    p.add_argument("--surface-train", default="supervised_L5_train.npz")
+    p.add_argument("--surface-train", default=SUPERVISED_L5_TRAIN_INPUT_DEFAULT)
     p.add_argument("--surface-val", default="")
-    p.add_argument("--surface-test", default="supervised_L5_test.npz")
-    p.add_argument("--context-train", default="supervised_L5_context_train.npz")
+    p.add_argument("--surface-test", default=SUPERVISED_L5_TEST_INPUT_DEFAULT)
+    p.add_argument("--context-train", default=CONTEXT_L5_TRAIN_INPUT_DEFAULT)
     p.add_argument("--context-val", default="")
-    p.add_argument("--context-test", default="supervised_L5_context_test.npz")
-    p.add_argument("--surface-scalers", default="supervised_L5_scalers.json")
-    p.add_argument("--quotes-csv", default="model_core_fields_iv_recomputed.csv")
-    p.add_argument("--outdir", default="artifacts/quote_space_only_v2")
+    p.add_argument("--context-test", default=CONTEXT_L5_TEST_INPUT_DEFAULT)
+    p.add_argument("--surface-scalers", default=SUPERVISED_L5_SCALERS_INPUT_DEFAULT)
+    p.add_argument("--quotes-csv", default=QUOTE_TRAINING_INPUT_DEFAULT)
+    p.add_argument("--outdir", default=MODEL_RUN_DIR_CANONICAL)
 
     p.add_argument("--max-quotes-per-sample", type=int, default=48)
     p.add_argument("--min-quotes-per-sample", type=int, default=8)
     p.add_argument("--quote-chunksize", type=int, default=700_000)
+    p.add_argument("--quote-cache-path", default="", help="Optional cache file for aligned quote reservoirs.")
+    p.add_argument(
+        "--quote-moneyness-min",
+        type=float,
+        default=0.0,
+        help="Optional lower bound on quote moneyness K/F used in training/eval alignment.",
+    )
+    p.add_argument(
+        "--quote-moneyness-max",
+        type=float,
+        default=0.0,
+        help="Optional upper bound on quote moneyness K/F used in training/eval alignment.",
+    )
 
     p.add_argument("--emb-dim", type=int, default=6)
     p.add_argument("--hidden-channels", type=int, default=64)
@@ -125,6 +149,7 @@ def load_and_validate(surface_npz: str, context_npz: str, split_name: str) -> di
             else np.zeros((len(s["X"]), 0, s["X"].shape[2], s["X"].shape[3]), dtype=np.float32)
         ),
         "ticker_id": s["ticker_id"].astype(np.int64),
+        "input_end_date": s["input_end_date"].astype("U10") if "input_end_date" in s.files else s["target_date"].astype("U10"),
         "target_date": s["target_date"].astype("U10"),
         "context": c["C"].astype(np.float32),
     }
@@ -202,6 +227,37 @@ def interpolate_grid_to_quotes_torch(torch, w_grid, k_q, tau_q, k_grid, tau_grid
     w_t1 = torch.gather(w_k, 2, t_hi.unsqueeze(-1)).squeeze(-1)
     w_q = w_t0 + a_t * (w_t1 - w_t0)
     return torch.sqrt(torch.clamp(w_q, min=eps) / torch.clamp(tau_q, min=eps))
+
+
+def interpolate_prev_quotes_to_targets_torch(
+    torch,
+    src_k,
+    src_tau,
+    src_sigma,
+    src_mask,
+    tgt_k,
+    tgt_tau,
+    k_span,
+    tau_span,
+    eps=1e-8,
+    topk=4,
+):
+    if src_k.shape[1] == 0:
+        return torch.zeros_like(tgt_k)
+    k_scale = max(float(k_span), eps)
+    tau_scale = max(float(tau_span), eps)
+    dk = (tgt_k[:, :, None] - src_k[:, None, :]) / k_scale
+    dt = (tgt_tau[:, :, None] - src_tau[:, None, :]) / tau_scale
+    dist2 = dk * dk + dt * dt
+    dist2 = dist2.masked_fill(src_mask[:, None, :] <= 0, float("inf"))
+    nn_k = min(int(topk), int(src_k.shape[1]))
+    vals, idx = torch.topk(dist2, k=nn_k, dim=2, largest=False)
+    gathered_sigma = torch.gather(src_sigma[:, None, :].expand(-1, tgt_k.shape[1], -1), 2, idx)
+    valid = torch.isfinite(vals)
+    inv = torch.where(valid, 1.0 / torch.clamp(vals, min=eps), torch.zeros_like(vals))
+    inv_sum = torch.clamp(inv.sum(dim=2), min=eps)
+    pred = (inv * gathered_sigma).sum(dim=2) / inv_sum
+    return pred
 
 
 def weighted_huber_loss(torch, pred, target, weight, mask, delta=0.02, eps=1e-8):
@@ -325,6 +381,39 @@ def build_time_decay_weights(ticker_id: np.ndarray, target_date: np.ndarray, hal
     return out
 
 
+def compute_quote_weights_from_components(q_vega: np.ndarray, q_spread: np.ndarray, quote_vega_power: float) -> np.ndarray:
+    vega_term = np.clip(np.maximum(q_vega, 1e-12) ** float(quote_vega_power), 1e-12, None)
+    return np.clip(vega_term * q_spread, 1e-3, 100.0).astype(np.float32)
+
+
+def _quote_cache_key(
+    *,
+    tid: np.ndarray,
+    input_end_date: np.ndarray,
+    target_date: np.ndarray,
+    split_code: np.ndarray,
+    q: int,
+    k_min: float,
+    k_max: float,
+    tau_min: float,
+    tau_max: float,
+    quotes_csv: str,
+) -> str:
+    h = hashlib.sha256()
+    h.update(np.asarray(tid, dtype=np.int32).tobytes())
+    h.update(np.asarray(split_code, dtype=np.int8).tobytes())
+    h.update("||".join(np.asarray(input_end_date, dtype="U10").tolist()).encode("utf-8"))
+    h.update("||".join(np.asarray(target_date, dtype="U10").tolist()).encode("utf-8"))
+    h.update(f"{q}|{k_min:.12f}|{k_max:.12f}|{tau_min:.12f}|{tau_max:.12f}".encode("ascii"))
+    p = Path(quotes_csv)
+    if p.exists():
+        st = p.stat()
+        h.update(f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8"))
+    else:
+        h.update(quotes_csv.encode("utf-8"))
+    return h.hexdigest()
+
+
 def prepare_quote_aligned_splits(train_all, test_all, id_to_ticker, args, val_all=None, k_grid=None, tau_grid=None):
     if val_all is None:
         is_tr, is_val, val_start = make_train_val_mask(train_all["target_date"], args.val_frac)
@@ -334,6 +423,7 @@ def prepare_quote_aligned_splits(train_all, test_all, id_to_ticker, args, val_al
         X_aux = np.concatenate([train_all["aux_maps"], test_all["aux_maps"]], axis=0)
         C = np.concatenate([train_all["context"], test_all["context"]], axis=0)
         tid = np.concatenate([train_all["ticker_id"], test_all["ticker_id"]], axis=0)
+        in_end = np.concatenate([train_all["input_end_date"], test_all["input_end_date"]], axis=0)
         tdate = np.concatenate([train_all["target_date"], test_all["target_date"]], axis=0)
 
         split_code = np.full(len(X), 2, dtype=np.int8)
@@ -345,99 +435,179 @@ def prepare_quote_aligned_splits(train_all, test_all, id_to_ticker, args, val_al
         X_aux = np.concatenate([train_all["aux_maps"], val_all["aux_maps"], test_all["aux_maps"]], axis=0)
         C = np.concatenate([train_all["context"], val_all["context"], test_all["context"]], axis=0)
         tid = np.concatenate([train_all["ticker_id"], val_all["ticker_id"], test_all["ticker_id"]], axis=0)
+        in_end = np.concatenate([train_all["input_end_date"], val_all["input_end_date"], test_all["input_end_date"]], axis=0)
         tdate = np.concatenate([train_all["target_date"], val_all["target_date"], test_all["target_date"]], axis=0)
 
         split_code = np.full(len(X), 2, dtype=np.int8)
         split_code[: len(train_all["X"])] = 0
         split_code[len(train_all["X"]) : len(train_all["X"]) + len(val_all["X"])] = 1
 
-    key_arr = np.array([f"{id_to_ticker[int(t)]}|{d}" for t, d in zip(tid, tdate)], dtype=object)
+    target_key_arr = np.array([f"{id_to_ticker[int(t)]}|{d}" for t, d in zip(tid, tdate)], dtype=object)
+    prev_key_arr = np.array([f"{id_to_ticker[int(t)]}|{d}" for t, d in zip(tid, in_end)], dtype=object)
 
-    # reservoir arrays
-    N, Q = len(X), args.max_quotes_per_sample
-    q_k = np.zeros((N, Q), dtype=np.float32)
-    q_tau = np.zeros((N, Q), dtype=np.float32)
-    q_sigma = np.zeros((N, Q), dtype=np.float32)
-    q_w = np.zeros((N, Q), dtype=np.float32)
-    q_m = np.zeros((N, Q), dtype=np.float32)
-    seen = np.zeros(N, dtype=np.int32)
-    fill = np.zeros(N, dtype=np.int32)
+    target_key_to_idx: Dict[object, list[int]] = {}
+    prev_key_to_idx: Dict[object, list[int]] = {}
+    for i, k in enumerate(target_key_arr):
+        target_key_to_idx.setdefault(k, []).append(i)
+    for i, k in enumerate(prev_key_arr):
+        prev_key_to_idx.setdefault(k, []).append(i)
+    keys_set = set(target_key_to_idx.keys()) | set(prev_key_to_idx.keys())
 
-    key_to_idx = {}
-    for i, k in enumerate(key_arr):
-        if k not in key_to_idx:
-            key_to_idx[k] = i
-    keys_set = set(key_to_idx.keys())
+    def _reservoir_put(k_arr, tau_arr, sigma_arr, weight_arr, mask_arr, seen_arr, fill_arr, idx: int, k: float, tau: float, sigma: float, weight: float):
+        seen_arr[idx] += 1
+        n_seen = int(seen_arr[idx])
+        n_fill = int(fill_arr[idx])
+        if n_fill < Q:
+            pos = n_fill
+            fill_arr[idx] += 1
+        else:
+            j = random.randint(0, n_seen - 1)
+            if j >= Q:
+                return -1
+            pos = j
+        k_arr[idx, pos] = k
+        tau_arr[idx, pos] = tau
+        sigma_arr[idx, pos] = sigma
+        if weight_arr is not None:
+            weight_arr[idx, pos] = weight
+        mask_arr[idx, pos] = 1.0
+        return pos
 
     usecols = ["ticker", "date", "k", "tau", "sigma_final", "vega", "best_bid", "best_offer"]
     k_min = float(np.min(k_grid)) if k_grid is not None else -np.inf
     k_max = float(np.max(k_grid)) if k_grid is not None else np.inf
+    q_mny_min = float(getattr(args, "quote_moneyness_min", 0.0) or 0.0)
+    q_mny_max = float(getattr(args, "quote_moneyness_max", 0.0) or 0.0)
+    if q_mny_min > 0:
+        k_min = max(k_min, math.log(q_mny_min))
+    if q_mny_max > 0:
+        k_max = min(k_max, math.log(q_mny_max))
     tau_min = float(np.min(tau_grid)) if tau_grid is not None else 0.0
     tau_max = float(np.max(tau_grid)) if tau_grid is not None else np.inf
-    filter_stats = {"quotes_seen": 0, "quotes_kept": 0, "quotes_outside_grid": 0}
-    for chunk_id, chunk in enumerate(pd.read_csv(args.quotes_csv, usecols=usecols, chunksize=args.quote_chunksize), start=1):
-        chunk["ticker"] = chunk["ticker"].astype(str).str.upper().str.strip()
-        chunk["date"] = chunk["date"].astype(str)
-        keys = chunk["ticker"] + "|" + chunk["date"]
-        keep = keys.isin(keys_set)
-        if not keep.any():
-            continue
-        sub = chunk.loc[keep].copy()
-        sub["key"] = keys.loc[keep].values
-
-        for row in sub.itertuples(index=False):
-            idx = key_to_idx.get(row.key)
-            if idx is None:
+    cache_path = Path(args.quote_cache_path) if getattr(args, "quote_cache_path", "") else None
+    cache_key = _quote_cache_key(
+        tid=tid,
+        input_end_date=in_end,
+        target_date=tdate,
+        split_code=split_code,
+        q=int(args.max_quotes_per_sample),
+        k_min=k_min,
+        k_max=k_max,
+        tau_min=tau_min,
+        tau_max=tau_max,
+        quotes_csv=args.quotes_csv,
+    )
+    cache_loaded = False
+    if cache_path is not None and cache_path.exists():
+        cached = np.load(cache_path, allow_pickle=True)
+        if str(cached["cache_key"].item()) == cache_key:
+            q_k = cached["q_k"].astype(np.float32)
+            q_tau = cached["q_tau"].astype(np.float32)
+            q_sigma = cached["q_sigma"].astype(np.float32)
+            q_vega = cached["q_vega"].astype(np.float32)
+            q_spread = cached["q_spread"].astype(np.float32)
+            q_m = cached["q_mask"].astype(np.float32)
+            p_k = cached["prev_q_k"].astype(np.float32)
+            p_tau = cached["prev_q_tau"].astype(np.float32)
+            p_sigma = cached["prev_q_sigma"].astype(np.float32)
+            p_m = cached["prev_q_mask"].astype(np.float32)
+            filter_stats = json.loads(str(cached["filter_stats_json"].item()))
+            cache_loaded = True
+            print(f"Loaded quote cache: {cache_path}")
+    if not cache_loaded:
+        # reservoir arrays
+        N, Q = len(X), args.max_quotes_per_sample
+        q_k = np.zeros((N, Q), dtype=np.float32)
+        q_tau = np.zeros((N, Q), dtype=np.float32)
+        q_sigma = np.zeros((N, Q), dtype=np.float32)
+        q_vega = np.zeros((N, Q), dtype=np.float32)
+        q_spread = np.zeros((N, Q), dtype=np.float32)
+        q_m = np.zeros((N, Q), dtype=np.float32)
+        seen = np.zeros(N, dtype=np.int32)
+        fill = np.zeros(N, dtype=np.int32)
+        p_k = np.zeros((N, Q), dtype=np.float32)
+        p_tau = np.zeros((N, Q), dtype=np.float32)
+        p_sigma = np.zeros((N, Q), dtype=np.float32)
+        p_m = np.zeros((N, Q), dtype=np.float32)
+        seen_prev = np.zeros(N, dtype=np.int32)
+        fill_prev = np.zeros(N, dtype=np.int32)
+        filter_stats = {
+            "quotes_seen": 0,
+            "quotes_kept": 0,
+            "quotes_outside_grid": 0,
+            "effective_k_min": k_min,
+            "effective_k_max": k_max,
+        }
+        for chunk_id, chunk in enumerate(pd.read_csv(args.quotes_csv, usecols=usecols, chunksize=args.quote_chunksize), start=1):
+            chunk["ticker"] = chunk["ticker"].astype(str).str.upper().str.strip()
+            chunk["date"] = chunk["date"].astype(str)
+            keys = chunk["ticker"] + "|" + chunk["date"]
+            keep = keys.isin(keys_set)
+            if not keep.any():
                 continue
+            sub = chunk.loc[keep].copy()
+            sub["key"] = keys.loc[keep].values
 
-            filter_stats["quotes_seen"] += 1
-            k = float(row.k)
-            tau = float(row.tau)
-            sigma = float(row.sigma_final)
-            if not (np.isfinite(k) and np.isfinite(tau) and np.isfinite(sigma) and tau > 0 and sigma > 0):
-                continue
-            if k < k_min or k > k_max or tau < tau_min or tau > tau_max:
-                filter_stats["quotes_outside_grid"] += 1
-                continue
-
-            vega = abs(float(row.vega)) if np.isfinite(row.vega) else 1.0
-            if not np.isfinite(vega) or vega <= 1e-12:
-                vega = 1.0
-
-            if np.isfinite(row.best_bid) and np.isfinite(row.best_offer):
-                bid = float(row.best_bid)
-                ask = float(row.best_offer)
-                mid = 0.5 * (bid + ask)
-                rel = (ask - bid) / mid if (ask >= bid and mid > 1e-12) else 0.30
-            else:
-                rel = 0.30
-            spread_w = float(np.clip(1.0 / (1.0 + (rel / 0.30) ** 2), 0.05, 1.0))
-            vega_term = float(np.clip(vega, 1e-12, None) ** float(args.quote_vega_power))
-            wt = float(np.clip(vega_term * spread_w, 1e-3, 100.0))
-
-            seen[idx] += 1
-            n_seen = int(seen[idx])
-            n_fill = int(fill[idx])
-            if n_fill < Q:
-                pos = n_fill
-                fill[idx] += 1
-            else:
-                j = random.randint(0, n_seen - 1)
-                if j >= Q:
+            for row in sub.itertuples(index=False):
+                k = float(row.k)
+                tau = float(row.tau)
+                sigma = float(row.sigma_final)
+                if not (np.isfinite(k) and np.isfinite(tau) and np.isfinite(sigma) and tau > 0 and sigma > 0):
                     continue
-                pos = j
+                if k < k_min or k > k_max or tau < tau_min or tau > tau_max:
+                    filter_stats["quotes_outside_grid"] += 1
+                    continue
 
-            q_k[idx, pos] = k
-            q_tau[idx, pos] = tau
-            q_sigma[idx, pos] = sigma
-            q_w[idx, pos] = wt
-            q_m[idx, pos] = 1.0
-            filter_stats["quotes_kept"] += 1
+                vega = abs(float(row.vega)) if np.isfinite(row.vega) else 1.0
+                if not np.isfinite(vega) or vega <= 1e-12:
+                    vega = 1.0
 
-        if chunk_id % 10 == 0:
-            print(f"Scanned quote chunks={chunk_id}")
+                if np.isfinite(row.best_bid) and np.isfinite(row.best_offer):
+                    bid = float(row.best_bid)
+                    ask = float(row.best_offer)
+                    mid = 0.5 * (bid + ask)
+                    rel = (ask - bid) / mid if (ask >= bid and mid > 1e-12) else 0.30
+                else:
+                    rel = 0.30
+                spread_w = float(np.clip(1.0 / (1.0 + (rel / 0.30) ** 2), 0.05, 1.0))
+
+                tgt_idx_list = target_key_to_idx.get(row.key, [])
+                if tgt_idx_list:
+                    filter_stats["quotes_seen"] += 1
+                    for idx in tgt_idx_list:
+                        pos = _reservoir_put(q_k, q_tau, q_sigma, q_vega, q_m, seen, fill, idx, k, tau, sigma, vega)
+                        if pos >= 0:
+                            filter_stats["quotes_kept"] += 1
+                            q_spread[idx, pos] = spread_w
+
+                prev_idx_list = prev_key_to_idx.get(row.key, [])
+                for idx in prev_idx_list:
+                    _reservoir_put(p_k, p_tau, p_sigma, None, p_m, seen_prev, fill_prev, idx, k, tau, sigma, 1.0)
+
+            if chunk_id % 10 == 0:
+                print(f"Scanned quote chunks={chunk_id}")
+
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                cache_path,
+                cache_key=np.asarray(cache_key),
+                q_k=q_k,
+                q_tau=q_tau,
+                q_sigma=q_sigma,
+                q_vega=q_vega,
+                q_spread=q_spread,
+                q_mask=q_m,
+                prev_q_k=p_k,
+                prev_q_tau=p_tau,
+                prev_q_sigma=p_sigma,
+                prev_q_mask=p_m,
+                filter_stats_json=np.asarray(json.dumps(filter_stats)),
+            )
+            print(f"Saved quote cache: {cache_path}")
 
     valid = q_m.sum(axis=1) >= args.min_quotes_per_sample
+    q_w = compute_quote_weights_from_components(q_vega, q_spread, float(args.quote_vega_power))
 
     def slice_split(code):
         m = valid & (split_code == code)
@@ -450,8 +620,14 @@ def prepare_quote_aligned_splits(train_all, test_all, id_to_ticker, args, val_al
             "q_k": q_k[m],
             "q_tau": q_tau[m],
             "q_sigma": q_sigma[m],
+            "q_vega": q_vega[m],
+            "q_spread": q_spread[m],
             "q_w": q_w[m],
             "q_mask": q_m[m],
+            "prev_q_k": p_k[m],
+            "prev_q_tau": p_tau[m],
+            "prev_q_sigma": p_sigma[m],
+            "prev_q_mask": p_m[m],
         }
 
     return slice_split(0), slice_split(1), slice_split(2), val_start, filter_stats
@@ -466,7 +642,7 @@ def main() -> None:
     except ImportError as exc:
         raise SystemExit(f"PyTorch is required: {exc}")
 
-    from model_grid2grid import GridDeltaConvNet
+    from surface_model import GridDeltaConvNet
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -523,22 +699,34 @@ def main() -> None:
     std_t = torch.tensor(std_np, device=device)
     k_grid = torch.tensor(k_grid_np, device=device)
     tau_grid = torch.tensor(tau_grid_np, device=device)
+    k_span = float(np.max(k_grid_np) - np.min(k_grid_np))
+    tau_span = float(np.max(tau_grid_np) - np.min(tau_grid_np))
 
-    def make_loader(ds, shuffle):
+    def make_loader(ds, shuffle, include_prev=False):
         num_workers = max(0, int(args.dataloader_workers))
+        tensors = [
+            torch.from_numpy(ds["X"]),
+            torch.from_numpy(ds["aux_maps"]),
+            torch.from_numpy(ds["context"]),
+            torch.from_numpy(ds["ticker_id"]),
+            torch.from_numpy(ds["q_k"]),
+            torch.from_numpy(ds["q_tau"]),
+            torch.from_numpy(ds["q_sigma"]),
+            torch.from_numpy(ds["q_w"]),
+            torch.from_numpy(ds["q_mask"]),
+            torch.from_numpy(ds["sample_w"]),
+        ]
+        if include_prev:
+            tensors.extend(
+                [
+                    torch.from_numpy(ds["prev_q_k"]),
+                    torch.from_numpy(ds["prev_q_tau"]),
+                    torch.from_numpy(ds["prev_q_sigma"]),
+                    torch.from_numpy(ds["prev_q_mask"]),
+                ]
+            )
         return DataLoader(
-            TensorDataset(
-                torch.from_numpy(ds["X"]),
-                torch.from_numpy(ds["aux_maps"]),
-                torch.from_numpy(ds["context"]),
-                torch.from_numpy(ds["ticker_id"]),
-                torch.from_numpy(ds["q_k"]),
-                torch.from_numpy(ds["q_tau"]),
-                torch.from_numpy(ds["q_sigma"]),
-                torch.from_numpy(ds["q_w"]),
-                torch.from_numpy(ds["q_mask"]),
-                torch.from_numpy(ds["sample_w"]),
-            ),
+            TensorDataset(*tensors),
             batch_size=args.batch_size,
             shuffle=shuffle,
             num_workers=num_workers,
@@ -548,7 +736,7 @@ def main() -> None:
 
     tr_dl = make_loader(train_ds, True)
     va_dl = make_loader(val_ds, False)
-    te_dl = make_loader(test_ds, False)
+    te_dl = make_loader(test_ds, False, include_prev=True)
 
     L, K, M = train_ds["X"].shape[1:]
     context_dim = train_ds["context"].shape[1]
@@ -733,7 +921,7 @@ def main() -> None:
     }
 
     with torch.no_grad():
-        for xb, ab, cb, tb, kq, tq, sq, wq, mq, sw in te_dl:
+        for xb, ab, cb, tb, kq, tq, sq, wq, mq, sw, pk, pt, ps, pm in te_dl:
             xb = xb.to(device)
             ab = ab.to(device)
             cb = cb.to(device)
@@ -742,16 +930,29 @@ def main() -> None:
             tq = tq.to(device)
             sq = sq.to(device)
             mq = mq.to(device)
+            pk = pk.to(device)
+            pt = pt.to(device)
+            ps = ps.to(device)
+            pm = pm.to(device)
             if args.context_z_clip > 0:
                 cb = torch.clamp(cb, -args.context_z_clip, args.context_z_clip)
 
             _, y_scaled = model(xb, cb, tb, aux_maps=ab)
-            y_last = xb[:, -1, :, :]
             y_w = decode_surface_from_scaled(torch, y_scaled, tb, mean_t, std_t, scaler_payload, eps=args.epsilon)
-            y_last_w = decode_surface_from_scaled(torch, y_last, tb, mean_t, std_t, scaler_payload, eps=args.epsilon)
 
             sig_m = interpolate_grid_to_quotes_torch(torch, y_w, kq, tq, k_grid, tau_grid, eps=args.epsilon)
-            sig_p = interpolate_grid_to_quotes_torch(torch, y_last_w, kq, tq, k_grid, tau_grid, eps=args.epsilon)
+            sig_p = interpolate_prev_quotes_to_targets_torch(
+                torch,
+                pk,
+                pt,
+                ps,
+                pm,
+                kq,
+                tq,
+                k_span=k_span,
+                tau_span=tau_span,
+                eps=args.epsilon,
+            )
 
             for i in range(tb.size(0)):
                 mask_i = mq[i] > 0

@@ -9,16 +9,21 @@ from pathlib import Path
 
 import numpy as np
 
-from model_grid2grid import GridDeltaConvNet
-from train_quote_space_only_v2 import choose_device, decode_surface_from_scaled, set_seed
+from surface_model import GridDeltaConvNet
+from pipeline_paths import (
+    CONTEXT_L5_TEST_INPUT_DEFAULT,
+    SUPERVISED_L5_SCALERS_INPUT_DEFAULT,
+    SUPERVISED_L5_TEST_INPUT_DEFAULT,
+)
+from stage08_train_surface_model import choose_device, decode_surface_from_scaled, set_seed
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Export arbitrage stats for single model checkpoint.")
     p.add_argument("--checkpoint", required=True)
-    p.add_argument("--surface-test", default="supervised_L5_test.npz")
-    p.add_argument("--context-test", default="supervised_L5_context_test.npz")
-    p.add_argument("--surface-scalers", default="supervised_L5_scalers.json")
+    p.add_argument("--surface-test", default=SUPERVISED_L5_TEST_INPUT_DEFAULT)
+    p.add_argument("--context-test", default=CONTEXT_L5_TEST_INPUT_DEFAULT)
+    p.add_argument("--surface-scalers", default=SUPERVISED_L5_SCALERS_INPUT_DEFAULT)
     p.add_argument("--out-json", required=True)
     p.add_argument("--epsilon", type=float, default=1e-8)
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])

@@ -24,11 +24,17 @@ from typing import Dict, List
 import numpy as np
 import pandas as pd
 
+from pipeline_paths import (
+    CORE_FIELDS_CANONICAL,
+    CORE_FIELDS_REJECTS_CANONICAL,
+    CORE_FIELDS_REPORT_CANONICAL,
+    JOINED_OPTIONS_INPUT_DEFAULT,
+)
 
-INPUT_DEFAULT = "joined_options_underlying.csv"
-OUTPUT_DEFAULT = "model_core_fields.csv"
-REPORT_DEFAULT = "quality_report.json"
-REJECTS_DEFAULT = "rejected_rows_sample.csv"
+INPUT_DEFAULT = JOINED_OPTIONS_INPUT_DEFAULT
+OUTPUT_DEFAULT = CORE_FIELDS_CANONICAL
+REPORT_DEFAULT = CORE_FIELDS_REPORT_CANONICAL
+REJECTS_DEFAULT = CORE_FIELDS_REJECTS_CANONICAL
 
 
 def parse_args() -> argparse.Namespace:

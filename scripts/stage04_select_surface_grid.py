@@ -16,10 +16,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from pipeline_paths import (
+    CORE_FIELDS_INPUT_DEFAULT,
+    SURFACE_GRID_CANONICAL,
+    SURFACE_GRID_REPORT_CANONICAL,
+)
 
-INPUT_DEFAULT = "model_core_fields_iv_recomputed.csv"
-REPORT_DEFAULT = "surface_grid_report.json"
-GRID_DEFAULT = "surface_grid.json"
+INPUT_DEFAULT = CORE_FIELDS_INPUT_DEFAULT
+REPORT_DEFAULT = SURFACE_GRID_REPORT_CANONICAL
+GRID_DEFAULT = SURFACE_GRID_CANONICAL
 
 
 def parse_int_list(s: str) -> list[int]:

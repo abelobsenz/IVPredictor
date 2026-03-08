@@ -1,24 +1,15 @@
-.DS_Store
 .venv/
 __pycache__/
 *.pyc
-*.pyo
-*.pyd
+.DS_Store
 
-artifacts/
-old/
 snapshots/
-preserved_data/
 
-FULL_*.csv
-joined_options_underlying_*.csv
-model_core_fields_*.csv
-daily_surface_grid_*.csv
-daily_surface_meta_*.csv
-rejected_rows_sample_*.csv
-quality_report_*.json
+artifacts/models/
+artifacts/quote_cache/
+artifacts/reports/
+artifacts/smoke_restart_20260308/
 
-supervised_L5_*.npz
-supervised_L5_*_context_daily.csv
-
-start
+data/raw/
+data/intermediate/
+data/processed/
